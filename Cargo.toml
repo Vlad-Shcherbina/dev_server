@@ -9,3 +9,10 @@ edition = "2021"
 httparse = "*"
 log = "*"
 form_urlencoded = "*"
+
+[profile.dev.package."*"]
+opt-level = "s"
+debug = false
+
+[profile.dev]
+debug = 1
