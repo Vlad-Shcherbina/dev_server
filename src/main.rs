@@ -1,5 +1,3 @@
-#![feature(maybe_uninit_uninit_array)]
-
 mod dev_server;
 mod logger;
 

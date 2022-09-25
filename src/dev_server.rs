@@ -2,7 +2,6 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::io::Write;
 use std::net::{TcpListener, TcpStream};
-use std::mem::MaybeUninit;
 use std::borrow::Cow;
 
 pub struct Request<'a, 'h> {
@@ -157,10 +156,9 @@ fn next_raw_request<'a>(
             return Ok(None);
         }
         len += n;
-        let mut headers: [MaybeUninit<httparse::Header>; MAX_HEADERS] =
-            MaybeUninit::uninit_array::<MAX_HEADERS>();
-        let mut req = httparse::Request::new(&mut []);
-        match req.parse_with_uninit_headers(buf, &mut headers) {
+        let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
+        let mut req = httparse::Request::new(&mut headers);
+        match req.parse(buf) {
             Ok(httparse::Status::Complete(k)) => break k,
             Ok(httparse::Status::Partial) => {}
             Err(e) => {
