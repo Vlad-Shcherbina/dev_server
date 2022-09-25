@@ -119,7 +119,13 @@ where
         match resp {
             Response::PlainResponse(resp) => {
                 log::info!("{} {}", addr, resp.status);
-                stream.write_all(&resp.data).unwrap();
+                match stream.write_all(&resp.data) {
+                    Ok(()) => {}
+                    Err(e) => {
+                        log::warn!("{} error sending response: {}", addr, e);
+                        return;
+                    }
+                }
             }
         }
     }
