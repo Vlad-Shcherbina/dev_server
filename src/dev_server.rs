@@ -93,7 +93,7 @@ where
         log::info!("{} {} {}", addr, raw_req.method, raw_req.path);
         let (path, query) = raw_req.path.split_once('?').unwrap_or((raw_req.path, ""));
         query_buf.clear();
-        query_buf.extend(url::form_urlencoded::parse(query.as_bytes()));
+        query_buf.extend(form_urlencoded::parse(query.as_bytes()));
         query_args.clear();
         for (k, v) in &query_buf {
             query_args.insert(k.as_ref(), v.as_ref());
