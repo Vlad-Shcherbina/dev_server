@@ -176,6 +176,9 @@ fn next_raw_request<'a>(
     let k = req.parse(&buf[..header_len]).unwrap().unwrap();
     assert_eq!(k, header_len);
 
+    // TODO: Transfer-Encoding is not supported, only Content-Length
+    // (https://tools.ietf.org/html/rfc7230#section-3.3)
+
     let mut body_len = 0usize;
     for h in req.headers.iter() {
         if h.name.eq_ignore_ascii_case("Content-Length") {
