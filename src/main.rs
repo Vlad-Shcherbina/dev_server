@@ -1,5 +1,6 @@
 mod dev_server;
 mod logger;
+mod static_files;
 
 use dev_server::Response;
 
@@ -15,6 +16,6 @@ fn main() {
                 .header("Content-Type", "text/html")
                 .body("hello");
         }
-        Response::code("404 Not Found").body("not found")
+        static_files::static_handler(std::path::Path::new("."), req)
     });
 }
