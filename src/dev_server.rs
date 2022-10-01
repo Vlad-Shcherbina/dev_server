@@ -26,6 +26,9 @@ impl Response {
         let mut data: Vec<u8> = vec![];
         write!(data, "HTTP/1.1 {}\r\n", s).unwrap();
         ResponseHeadersBuilder { data, status: s.to_owned() }
+        .header("Cache-Control", "no-store")
+        // No need to save traffic on a local server.
+        // And nice not to worry about stale content.
     }
 }
 
