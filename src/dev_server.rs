@@ -1,22 +1,21 @@
-use std::collections::HashMap;
+#![allow(dead_code)]
 use std::io::Read;
 use std::io::Write;
+use std::net::SocketAddr;
 use std::net::{TcpListener, TcpStream};
-use std::borrow::Cow;
+use std::sync::{Condvar, Mutex};
 
-pub struct Request<'a, 'h> {
+pub use httparse::Header;
+
+pub struct Request<'a> {
     pub method: &'a str,
     pub path: &'a str,
-    pub headers: &'a [(&'a str, &'a [u8])],
-    pub query_args: &'h mut HashMap<&'a str, &'a str>,
+    pub headers: &'a [Header<'a>],
     pub body: Box<[u8]>,
 }
 
-pub enum Response {
-    PlainResponse(PlainResponse),
-}
-
-pub struct PlainResponse {
+// To let a handler take over the connection (websocket, streaming), make this an enum.
+pub struct Response {
     status: String,
     data: Vec<u8>,
 }
@@ -24,7 +23,7 @@ pub struct PlainResponse {
 impl Response {
     pub fn code(s: &str) -> ResponseHeadersBuilder {
         let mut data: Vec<u8> = vec![];
-        write!(data, "HTTP/1.1 {}\r\n", s).unwrap();
+        write!(data, "HTTP/1.1 {s}\r\n").unwrap();
         ResponseHeadersBuilder { data, status: s.to_owned() }
         .header("Cache-Control", "no-store")
         // No need to save traffic on a local server.
@@ -39,35 +38,43 @@ pub struct ResponseHeadersBuilder {
 
 impl ResponseHeadersBuilder {
     pub fn header(mut self, name: &str, value: impl std::fmt::Display) -> Self {
-        write!(self.data, "{}: {}\r\n", name, value).unwrap();
+        write!(self.data, "{name}: {value}\r\n").unwrap();
         self
     }
     pub fn body(mut self, body: impl AsRef<[u8]>) -> Response {
         let body = body.as_ref();
         write!(self.data, "Content-Length: {}\r\n\r\n", body.len()).unwrap();
         self.data.extend_from_slice(body);
-        Response::PlainResponse(PlainResponse {
+        Response {
             status: self.status,
             data: self.data,
-        })
+        }
     }
 }
 
 pub fn serve_forever<H>(listener: TcpListener, handler: H) -> !
 where
-    H: FnMut(Request) -> Response,
-    H: Copy,
-    H: Send,
+    H: Fn(Request) -> Response + Sync,
 {
-    std::thread::scope(|scope| {
-        loop {
-            let (stream, addr) = listener.accept().unwrap();
-            scope.spawn(move || {
-                log::info!("{} connected", addr);
-                serve_connection(stream, handler);
-                log::info!("{} disconnected", addr);
-            });
-        }
+    // Dynamically growing thread pool: idle workers all block in accept(),
+    // and when the last one gets a connection, the main thread spawns another.
+    // There is no shrinking (both for simplicity and to get accurate CPU time reporting).
+    let idle = Mutex::new(0usize);
+    let idle_changed = Condvar::new();
+    let worker = || loop {
+        let (stream, addr) = listener.accept().unwrap();
+        *idle.lock().unwrap() -= 1;
+        idle_changed.notify_one();
+        log::info!("{addr} connected");
+        serve_connection(stream, &handler);
+        log::info!("{addr} disconnected");
+        *idle.lock().unwrap() += 1;
+    };
+    std::thread::scope(|scope| loop {
+        let mut n = idle_changed.wait_while(idle.lock().unwrap(), |n| *n > 0).unwrap();
+        *n += 1;
+        drop(n);
+        scope.spawn(worker);
     })
 }
 
@@ -77,101 +84,64 @@ where
 {
     let addr = stream.peer_addr().unwrap();
     loop {
-        let mut query_buf: Vec<(Cow<str>, Cow<str>)> = vec![];
-        let mut query_args: HashMap<&str, &str> = HashMap::new();
-        let mut headers_buf: Vec<(&str, &[u8])> = vec![];
-
         let mut buf = vec![0u8; MAX_HEADER_SIZE];
         let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
 
-        let raw_req = match next_raw_request(&mut stream, &mut buf, &mut headers) {
-            Ok(Some(req)) => req,
-            Ok(None) => return,
-            Err(e) => {
-                log::warn!("{} error reading request: {}", addr, e);
-                return;
-            }
+        let Some(req) = next_request(addr, &mut stream, &mut buf, &mut headers) else {
+            return;
         };
-        log::info!("{} {} {}", addr, raw_req.method, raw_req.path);
-        let (path, query) = raw_req.path.split_once('?').unwrap_or((raw_req.path, ""));
-        query_buf.clear();
-        query_buf.extend(form_urlencoded::parse(query.as_bytes()));
-        query_args.clear();
-        for (k, v) in &query_buf {
-            query_args.insert(k.as_ref(), v.as_ref());
-        }
-        headers_buf.clear();
-        for h in raw_req.headers {
-            headers_buf.push((h.name, h.value));
-        }
-
-        let req = Request {
-            method: raw_req.method,
-            path,
-            headers: &headers_buf,
-            query_args: &mut query_args,
-            body: raw_req.body,
-        };
+        log::info!("{addr} {} {}", req.method, req.path);
         let resp = handler(req);
 
-        if !query_args.is_empty() {
-            log::warn!("{} query args not consumed: {:?}", addr, query_args);
-        }
-
-        match resp {
-            Response::PlainResponse(resp) => {
-                log::info!("{} {}", addr, resp.status);
-                match stream.write_all(&resp.data) {
-                    Ok(()) => {}
-                    Err(e) => {
-                        log::warn!("{} error sending response: {}", addr, e);
-                        return;
-                    }
-                }
+        log::info!("{addr} {}", resp.status);
+        match stream.write_all(&resp.data) {
+            Ok(()) => {}
+            Err(e) => {
+                log::warn!("{addr} error sending response: {e}");
+                return;
             }
         }
     }
 }
 
-struct RawRequest<'a> {
-    method: &'a str,
-    path: &'a str,
-    headers: &'a [httparse::Header<'a>],
-    body: Box<[u8]>,
-}
-
 const MAX_HEADER_SIZE: usize = 8000;
 const MAX_HEADERS: usize = 50;
 
-fn next_raw_request<'a>(
+fn next_request<'a>(
+    addr: SocketAddr,
     stream: &mut TcpStream,
     buf: &'a mut [u8],
-    headers_buf: &'a mut [httparse::Header<'a>; MAX_HEADERS],
-) -> Result<Option<RawRequest<'a>>, std::io::Error> {
-    let addr = stream.peer_addr().unwrap();
+    headers_buf: &'a mut [Header<'a>; MAX_HEADERS],
+) -> Option<Request<'a>> {
     let mut len = 0;
     let header_len = loop {
-        let n = stream.read(&mut buf[len..])?;
+        let n = match stream.read(&mut buf[len..]) {
+            Ok(n) => n,
+            Err(e) => {
+                log::warn!("{addr} error reading request header: {e}");
+                return None;
+            }
+        };
         if n == 0 {
             if len != 0 {
-                log::warn!("{} disconnected while sending a request", addr);
+                log::warn!("{addr} disconnected while sending a request");
             }
-            return Ok(None);
+            return None;
         }
         len += n;
         let mut headers = [httparse::EMPTY_HEADER; MAX_HEADERS];
         let mut req = httparse::Request::new(&mut headers);
-        match req.parse(buf) {
+        match req.parse(&buf[..len]) {
             Ok(httparse::Status::Complete(k)) => break k,
             Ok(httparse::Status::Partial) => {}
             Err(e) => {
-                log::warn!("{} malformed request: {}", addr, e);
-                return Ok(None);
+                log::warn!("{addr} malformed request: {e}");
+                return None;
             }
         }
         if len == buf.len() {
-            log::warn!("{} request too large", addr);
-            return Ok(None);
+            log::warn!("{addr} request too large");
+            return None;
         }
     };
 
@@ -189,14 +159,25 @@ fn next_raw_request<'a>(
             break;
         }
     }
+
+    if len - header_len > body_len {
+        log::warn!("{addr} request body is larger ({}) than specified ({body_len})", len - header_len);
+        log::warn!("header: {:?}", String::from_utf8_lossy(&buf[..header_len]));
+        log::warn!("body: {:?}", String::from_utf8_lossy(&buf[header_len..len]));
+        return None;
+    }
+
     let mut body = vec![0u8; body_len].into_boxed_slice();
     body[..len - header_len].copy_from_slice(&buf[header_len..len]);
-    stream.read_exact(&mut body[len - header_len..])?;
+    if let Err(e) = stream.read_exact(&mut body[len - header_len..]) {
+        log::warn!("{addr} error reading request body: {e}");
+        return None;
+    }
 
-    Ok(Some(RawRequest {
+    Some(Request {
         method: req.method.unwrap(),
         path: req.path.unwrap(),
         headers: req.headers,
         body,
-    }))
+    })
 }

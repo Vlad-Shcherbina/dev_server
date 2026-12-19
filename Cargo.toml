@@ -8,7 +8,6 @@ edition = "2024"
 [dependencies]
 httparse = "*"
 log = "*"
-form_urlencoded = "*"
 
 [profile.dev.package."*"]
 opt-level = "s"
