@@ -3,8 +3,8 @@
 version = 4
 
 [[package]]
-name = "dev_server2"
-version = "0.1.0"
+name = "dev_server"
+version = "0.0.0"
 dependencies = [
  "httparse",
  "log",
